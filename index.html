@@ -33,6 +33,9 @@
   .muted-tag { font-size: 12px; color: #f87171; }
   input[type=range] { width: 100px; }
   [hidden] { display: none !important; }
+  details { margin-top: 20px; font-size: 12px; color: #9aa0a6; }
+  #relays { margin: 8px 0; }
+  #log { white-space: pre-wrap; background: #0e1013; padding: 8px; border-radius: 6px; max-height: 240px; overflow: auto; margin: 0; }
 </style>
 </head>
 <body>
@@ -58,10 +61,16 @@
   </section>
 
   <div id="status"></div>
+
+  <details id="debug" open>
+    <summary>Connection details</summary>
+    <div id="relays">Signaling relays: not joined</div>
+    <pre id="log"></pre>
+  </details>
 </main>
 
 <script type="module">
-import { joinRoom } from 'https://esm.run/trystero@0.27.0'
+import { joinRoom, getRelaySockets } from 'https://esm.run/trystero@0.27.0'
 
 const APP_ID = 'adir-p2p-voice'   // change to anything unique to you
 const $ = id => document.getElementById(id)
@@ -79,6 +88,20 @@ let audioCtx
 const people = new Map()   // userId -> { li, audio, gain, analyser, raf }
 
 function status(t) { $('status').textContent = t }
+function log(t) {
+  const time = new Date().toLocaleTimeString()
+  $('log').textContent += `${time}  ${t}\n`
+  $('log').scrollTop = $('log').scrollHeight
+}
+const short = id => (id || '').slice(0, 6)
+
+// Signaling relay health, every 2 seconds
+setInterval(() => {
+  if (!room) return
+  const sockets = Object.entries(getRelaySockets())
+  const open = sockets.filter(([, ws]) => ws.readyState === 1).length
+  $('relays').textContent = `Signaling relays: ${open} of ${sockets.length} connected`
+}, 2000)
 
 $('joinBtn').onclick = async () => {
   const name = $('nameInput').value.trim() || 'Anon'
@@ -97,7 +120,20 @@ $('joinBtn').onclick = async () => {
   }
 
   audioCtx = new AudioContext()   // created on click so browsers allow audio
+  await audioCtx.resume()
   room = joinRoom({ appId: APP_ID, password }, roomId)
+  log(`Joining room "${roomId}"${password ? ' (with password)' : ' (no password)'}`)
+  let anyone = false
+  setTimeout(() => {
+    if (!anyone) log('No one found after 30s. Check: same room name and password, and look at the relay count above.')
+  }, 30000)
+
+  room.onPeerJoin(({ peerId, userId }) => {
+    anyone = true
+    const conn = room.getPeers()[peerId]
+    log(`Peer connected: user ${short(userId)} (${conn?.direct === false ? 'relayed' : 'direct'})`)
+  })
+  room.onPeerLeave(({ userId }) => log(`Peer disconnected: user ${short(userId)}`))
 
   nameState = room.makeUserState('name', name)
   muteState = room.makeUserState('muted', false)
@@ -107,11 +143,13 @@ $('joinBtn').onclick = async () => {
 
   room.addStream(mic)
   room.onUserJoin(({ userId }) => {
+    log(`User joined: ${short(userId)}, sending my mic`)
     room.addStream(mic, { target: userId })
     status('')
   })
 
   room.onPeerStream((stream, { userId }) => {
+    log(`Receiving audio from ${short(userId)} (${stream.getAudioTracks().length} track)`)
     addPerson(userId, nameState.get(userId) || 'Connecting…', stream, false)
   })
 
@@ -128,7 +166,9 @@ $('joinBtn').onclick = async () => {
     if (p) p.li.querySelector('.muted-tag').hidden = !value
   })
 
-  room.onError?.(err => console.warn('room error', err))
+  room.onError(err => log(`Error: ${err.code} – ${err.message}`))
+  window.addEventListener('error', e => log('Page error: ' + e.message))
+  window.addEventListener('unhandledrejection', e => log('Page error: ' + (e.reason?.message || e.reason)))
 
   $('joinView').hidden = true
   $('callView').hidden = false
