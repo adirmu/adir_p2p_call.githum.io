@@ -73,6 +73,15 @@
 import { joinRoom, getRelaySockets } from 'https://esm.run/trystero@0.27.0'
 
 const APP_ID = 'adir-p2p-voice'   // change to anything unique to you
+
+// TURN relay, used only when two devices can't connect directly (e.g. phone on mobile data).
+// Paste the ICE server list from your Metered "Open Relay" dashboard here.
+// Leave it empty to stay direct-only.
+const TURN_SERVERS = [
+  // { urls: 'turn:XXXX.relay.metered.ca:80',                username: 'YOUR_USERNAME', credential: 'YOUR_CREDENTIAL' },
+  // { urls: 'turn:XXXX.relay.metered.ca:443',               username: 'YOUR_USERNAME', credential: 'YOUR_CREDENTIAL' },
+  // { urls: 'turns:XXXX.relay.metered.ca:443?transport=tcp', username: 'YOUR_USERNAME', credential: 'YOUR_CREDENTIAL' },
+]
 const $ = id => document.getElementById(id)
 
 // Remember last-used values
@@ -121,8 +130,12 @@ $('joinBtn').onclick = async () => {
 
   audioCtx = new AudioContext()   // created on click so browsers allow audio
   await audioCtx.resume()
-  room = joinRoom({ appId: APP_ID, password }, roomId)
-  log(`Joining room "${roomId}"${password ? ' (with password)' : ' (no password)'}`)
+  room = joinRoom({
+    appId: APP_ID,
+    password,
+    ...(TURN_SERVERS.length ? { turnConfig: TURN_SERVERS } : {})
+  }, roomId)
+  log(`Joining room "${roomId}"${password ? ' (with password)' : ' (no password)'}, TURN ${TURN_SERVERS.length ? 'on' : 'off'}`)
   let anyone = false
   setTimeout(() => {
     if (!anyone) log('No one found after 30s. Check: same room name and password, and look at the relay count above.')
