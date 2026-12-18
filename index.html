@@ -110,6 +110,8 @@ setInterval(() => {
 }, 2000)
 
 $('joinBtn').onclick = async () => {
+  if (room) return            // already joined / joining
+  $('joinBtn').disabled = true
   const name = $('nameInput').value.trim() || 'Anon'
   const roomId = ROOM_ID
   const password = undefined
@@ -121,6 +123,7 @@ $('joinBtn').onclick = async () => {
     })
   } catch (e) {
     status('Microphone access denied: ' + e.message)
+    $('joinBtn').disabled = false
     return
   }
 
@@ -199,6 +202,8 @@ $('leaveBtn').onclick = async () => {
   mic.getTracks().forEach(t => t.stop())
   for (const id of [...people.keys()]) removePerson(id)
   audioCtx.close()
+  room = null
+  $('joinBtn').disabled = false
   $('callView').hidden = true
   $('joinView').hidden = false
   $('muteBtn').textContent = 'Mute'
@@ -218,11 +223,15 @@ async function networkTest() {
   })
   const found = { host: 0, srflx: 0, relay: 0, prflx: 0 }
   const publicIps = new Set()
+  const mappedPorts = {}   // local port -> public ports seen from different STUN servers
   pc.onicecandidate = e => {
     if (!e.candidate) return
     const c = e.candidate
     found[c.type] = (found[c.type] || 0) + 1
-    if (c.type === 'srflx' && c.address) publicIps.add(c.address)
+    if (c.type === 'srflx' && c.address) {
+      publicIps.add(c.address)
+      ;(mappedPorts[c.relatedPort] ??= new Set()).add(c.port)
+    }
   }
   pc.createDataChannel('test')
   await pc.setLocalDescription(await pc.createOffer())
@@ -235,6 +244,12 @@ async function networkTest() {
 
   const ipv = [...publicIps].map(ip => ip.includes(':') ? 'IPv6' : 'IPv4').join(', ') || 'none'
   log(`Network test: host ${found.host}, STUN/public ${found.srflx} (${ipv}), TURN ${found.relay}`)
+  const sets = Object.values(mappedPorts)
+  if (sets.some(ports => ports.size > 1)) {
+    log('  → NAT type: SYMMETRIC (strict). Direct connections to/from this device will mostly fail. Needs TURN.')
+  } else if (sets.some(ports => ports.size === 1) && found.srflx > 1) {
+    log('  → NAT type: friendly (cone). Direct connections should work from this side.')
+  }
   if (!found.srflx) log('  → STUN got no answer: UDP is probably blocked on this network. Only TURN over TCP/443 will work here.')
   if (TURN_SERVERS.length && !found.relay) log('  → TURN is set but gave no relay address: check the credentials.')
 }
