@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+  body { margin: 0; background: #14161a; color: #e6e6e6; display: flex; justify-content: center; }
+  main { width: min(480px, 100%); padding: 24px 16px; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  label { display: block; font-size: 13px; color: #9aa0a6; margin: 12px 0 4px; }
+  input[type=text], input[type=password] {
+    width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px;
+    border: 1px solid #333; background: #1d2026; color: inherit; font-size: 15px;
+  }
+  button {
+    padding: 10px 16px; border-radius: 8px; border: 0; font-size: 15px;
+    background: #3b82f6; color: white; cursor: pointer; margin-top: 16px;
+  }
+  button.secondary { background: #2a2e36; }
+  button.danger { background: #b91c1c; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; }
+  #status { font-size: 13px; color: #9aa0a6; margin-top: 12px; min-height: 1em; }
+  ul { list-style: none; padding: 0; margin: 16px 0 0; }
+  li {
+    display: flex; align-items: center; gap: 12px; padding: 10px 12px;
+    background: #1d2026; border-radius: 8px; margin-bottom: 8px;
+  }
+  .dot { width: 12px; height: 12px; border-radius: 50%; background: #3a3f48; flex: none; transition: background .08s; }
+  .dot.talking { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+  .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .muted-tag { font-size: 12px; color: #f87171; }
+  input[type=range] { width: 100px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🎙️ Voice</h1>
+
+  <section id="joinView">
+    <label for="nameInput">Your name</label>
+    <input id="nameInput" type="text" placeholder="Adir">
+    <label for="roomInput">Room</label>
+    <input id="roomInput" type="text" placeholder="friends">
+    <label for="passInput">Room password (everyone must use the same one)</label>
+    <input id="passInput" type="password">
+    <button id="joinBtn">Join</button>
+  </section>
+
+  <section id="callView" hidden>
+    <div class="row">
+      <button id="muteBtn" class="secondary">Mute</button>
+      <button id="leaveBtn" class="danger">Leave</button>
+    </div>
+    <ul id="people"></ul>
+  </section>
+
+  <div id="status"></div>
+</main>
+
+<script type="module">
+import { joinRoom } from 'https://esm.run/trystero@0.27.0'
+
+const APP_ID = 'adir-p2p-voice'   // change to anything unique to you
+const $ = id => document.getElementById(id)
+
+// Remember last-used values
+for (const k of ['name', 'room']) {
+  const v = localStorageGet(k)
+  if (v) $(k + 'Input').value = v
+}
+function localStorageGet(k) { try { return localStorage.getItem('voice.' + k) } catch { return null } }
+function localStorageSet(k, v) { try { localStorage.setItem('voice.' + k, v) } catch {} }
+
+let room, mic, nameState, muteState
+let audioCtx
+const people = new Map()   // userId -> { li, audio, gain, analyser, raf }
+
+function status(t) { $('status').textContent = t }
+
+$('joinBtn').onclick = async () => {
+  const name = $('nameInput').value.trim() || 'Anon'
+  const roomId = $('roomInput').value.trim() || 'lobby'
+  const password = $('passInput').value || undefined
+  localStorageSet('name', name)
+  localStorageSet('room', roomId)
+
+  try {
+    mic = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    })
+  } catch (e) {
+    status('Microphone access denied: ' + e.message)
+    return
+  }
+
+  audioCtx = new AudioContext()   // created on click so browsers allow audio
+  room = joinRoom({ appId: APP_ID, password }, roomId)
+
+  nameState = room.makeUserState('name', name)
+  muteState = room.makeUserState('muted', false)
+
+  // Me, at the top of the list
+  addPerson('me', name + ' (you)', mic, true)
+
+  room.addStream(mic)
+  room.onUserJoin(({ userId }) => {
+    room.addStream(mic, { target: userId })
+    status('')
+  })
+
+  room.onPeerStream((stream, { userId }) => {
+    addPerson(userId, nameState.get(userId) || 'Connecting…', stream, false)
+  })
+
+  room.onUserLeave(({ userId }) => removePerson(userId))
+
+  nameState.onChange((value, { userId, self }) => {
+    if (self) return
+    const p = people.get(userId)
+    if (p) p.li.querySelector('.name').textContent = value || 'Anon'
+  })
+
+  muteState.onChange((value, { userId, self }) => {
+    const p = people.get(self ? 'me' : userId)
+    if (p) p.li.querySelector('.muted-tag').hidden = !value
+  })
+
+  room.onError?.(err => console.warn('room error', err))
+
+  $('joinView').hidden = true
+  $('callView').hidden = false
+  status(`In room "${roomId}". Waiting for others…`)
+}
+
+$('muteBtn').onclick = () => {
+  const track = mic.getAudioTracks()[0]
+  track.enabled = !track.enabled
+  $('muteBtn').textContent = track.enabled ? 'Mute' : 'Unmute'
+  muteState.set(!track.enabled)
+}
+
+$('leaveBtn').onclick = async () => {
+  await room.leave()
+  mic.getTracks().forEach(t => t.stop())
+  for (const id of [...people.keys()]) removePerson(id)
+  audioCtx.close()
+  $('callView').hidden = true
+  $('joinView').hidden = false
+  $('muteBtn').textContent = 'Mute'
+  status('Left the room.')
+}
+
+function addPerson(id, label, stream, isMe) {
+  removePerson(id)
+
+  const li = document.createElement('li')
+  li.innerHTML = `
+    <span class="dot"></span>
+    <span class="name"></span>
+    <span class="muted-tag" hidden>muted</span>
+    ${isMe ? '' : '<input type="range" min="0" max="2" step="0.05" value="1" title="Volume">'}
+  `
+  li.querySelector('.name').textContent = label
+  $('people').append(li)
+
+  const source = audioCtx.createMediaStreamSource(stream)
+  const analyser = audioCtx.createAnalyser()
+  analyser.fftSize = 512
+  source.connect(analyser)
+
+  let gain, audio
+  if (!isMe) {
+    // Chrome needs the stream attached to an element before Web Audio will play it
+    audio = new Audio()
+    audio.srcObject = stream
+    audio.muted = true
+    audio.play().catch(() => {})
+
+    gain = audioCtx.createGain()
+    source.connect(gain).connect(audioCtx.destination)
+    li.querySelector('input[type=range]').oninput = e => { gain.gain.value = +e.target.value }
+  }
+
+  // Speaking indicator
+  const data = new Uint8Array(analyser.fftSize)
+  const dot = li.querySelector('.dot')
+  const p = { li, audio, gain, analyser, raf: 0 }
+  const tick = () => {
+    analyser.getByteTimeDomainData(data)
+    let sum = 0
+    for (const v of data) sum += (v - 128) ** 2
+    const rms = Math.sqrt(sum / data.length)
+    dot.classList.toggle('talking', rms > 4)
+    p.raf = requestAnimationFrame(tick)
+  }
+  tick()
+
+  people.set(id, p)
+  if (!isMe) status('')
+}
+
+function removePerson(id) {
+  const p = people.get(id)
+  if (!p) return
+  cancelAnimationFrame(p.raf)
+  p.audio && (p.audio.srcObject = null)
+  p.li.remove()
+  people.delete(id)
+}
+</script>
+</body>
+</html>
