@@ -45,10 +45,6 @@
   <section id="joinView">
     <label for="nameInput">Your name</label>
     <input id="nameInput" type="text" placeholder="Adir">
-    <label for="roomInput">Room</label>
-    <input id="roomInput" type="text" placeholder="friends">
-    <label for="passInput">Room password (everyone must use the same one)</label>
-    <input id="passInput" type="password">
     <button id="joinBtn">Join</button>
   </section>
 
@@ -73,6 +69,7 @@
 import { joinRoom, getRelaySockets } from 'https://esm.run/trystero@0.27.0'
 
 const APP_ID = 'adir-p2p-voice'   // change to anything unique to you
+const ROOM_ID = 'main'            // everyone joins this one call
 
 // TURN relay, used only when two devices can't connect directly (e.g. phone on mobile data).
 // Paste the ICE server list from your Metered "Open Relay" dashboard here.
@@ -85,7 +82,7 @@ const TURN_SERVERS = [
 const $ = id => document.getElementById(id)
 
 // Remember last-used values
-for (const k of ['name', 'room']) {
+for (const k of ['name']) {
   const v = localStorageGet(k)
   if (v) $(k + 'Input').value = v
 }
@@ -93,7 +90,7 @@ function localStorageGet(k) { try { return localStorage.getItem('voice.' + k) } 
 function localStorageSet(k, v) { try { localStorage.setItem('voice.' + k, v) } catch {} }
 
 let room, mic, nameState, muteState
-let audioCtx
+let audioCtx, noOneTimer
 const people = new Map()   // userId -> { li, audio, gain, analyser, raf }
 
 function status(t) { $('status').textContent = t }
@@ -114,10 +111,9 @@ setInterval(() => {
 
 $('joinBtn').onclick = async () => {
   const name = $('nameInput').value.trim() || 'Anon'
-  const roomId = $('roomInput').value.trim() || 'lobby'
-  const password = $('passInput').value || undefined
+  const roomId = ROOM_ID
+  const password = undefined
   localStorageSet('name', name)
-  localStorageSet('room', roomId)
 
   try {
     mic = await navigator.mediaDevices.getUserMedia({
@@ -137,9 +133,11 @@ $('joinBtn').onclick = async () => {
   }, roomId)
   log(`Joining room "${roomId}"${password ? ' (with password)' : ' (no password)'}, TURN ${TURN_SERVERS.length ? 'on' : 'off'}`)
   let anyone = false
-  setTimeout(() => {
-    if (!anyone) log('No one found after 30s. Check: same room name and password, and look at the relay count above.')
+  clearTimeout(noOneTimer)
+  noOneTimer = setTimeout(() => {
+    if (!anyone) log('No one connected after 30s.')
   }, 30000)
+  networkTest()
 
   room.onPeerJoin(({ peerId, userId }) => {
     anyone = true
@@ -185,7 +183,7 @@ $('joinBtn').onclick = async () => {
 
   $('joinView').hidden = true
   $('callView').hidden = false
-  status(`In room "${roomId}". Waiting for others…`)
+  status('In the call. Waiting for others…')
 }
 
 $('muteBtn').onclick = () => {
@@ -196,6 +194,7 @@ $('muteBtn').onclick = () => {
 }
 
 $('leaveBtn').onclick = async () => {
+  clearTimeout(noOneTimer)
   await room.leave()
   mic.getTracks().forEach(t => t.stop())
   for (const id of [...people.keys()]) removePerson(id)
@@ -204,6 +203,40 @@ $('leaveBtn').onclick = async () => {
   $('joinView').hidden = false
   $('muteBtn').textContent = 'Mute'
   status('Left the room.')
+}
+
+// What can this device reach? Gathers ICE candidates and reports their types.
+//   host  = local address (works between devices on the same network)
+//   srflx = public address found via STUN (needed for direct connections across the internet)
+//   relay = TURN address (only if TURN_SERVERS is set)
+async function networkTest() {
+  const pc = new RTCPeerConnection({
+    iceServers: [
+      { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
+      ...TURN_SERVERS
+    ]
+  })
+  const found = { host: 0, srflx: 0, relay: 0, prflx: 0 }
+  const publicIps = new Set()
+  pc.onicecandidate = e => {
+    if (!e.candidate) return
+    const c = e.candidate
+    found[c.type] = (found[c.type] || 0) + 1
+    if (c.type === 'srflx' && c.address) publicIps.add(c.address)
+  }
+  pc.createDataChannel('test')
+  await pc.setLocalDescription(await pc.createOffer())
+  await new Promise(r => {
+    const done = () => pc.iceGatheringState === 'complete' && r()
+    pc.onicegatheringstatechange = done
+    setTimeout(r, 5000)
+  })
+  pc.close()
+
+  const ipv = [...publicIps].map(ip => ip.includes(':') ? 'IPv6' : 'IPv4').join(', ') || 'none'
+  log(`Network test: host ${found.host}, STUN/public ${found.srflx} (${ipv}), TURN ${found.relay}`)
+  if (!found.srflx) log('  → STUN got no answer: UDP is probably blocked on this network. Only TURN over TCP/443 will work here.')
+  if (TURN_SERVERS.length && !found.relay) log('  → TURN is set but gave no relay address: check the credentials.')
 }
 
 function addPerson(id, label, stream, isMe) {
