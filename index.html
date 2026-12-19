@@ -7,7 +7,8 @@
 <style>
   :root { color-scheme: dark; font-family: system-ui, sans-serif; }
   body { margin: 0; background: #14161a; color: #e6e6e6; display: flex; justify-content: center; }
-  main { width: min(480px, 100%); padding: 24px 16px; }
+  main { width: min(960px, 100%); padding: 24px 16px; box-sizing: border-box; }
+  #joinView { max-width: 420px; }
   h1 { font-size: 20px; margin: 0 0 16px; }
   label { display: block; font-size: 13px; color: #9aa0a6; margin: 12px 0 4px; }
   input[type=text], input[type=password] {
@@ -35,6 +36,23 @@
   [hidden] { display: none !important; }
   details { margin-top: 20px; font-size: 12px; color: #9aa0a6; }
   #relays { margin: 8px 0; }
+  .call-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
+  @media (max-width: 720px) { .call-grid { grid-template-columns: 1fr; } }
+  .chat {
+    background: #1d2026; border-radius: 10px; display: flex; flex-direction: column;
+    height: min(70vh, 600px); margin-top: 16px;
+  }
+  .chat h2 { font-size: 14px; margin: 0; padding: 12px 14px; border-bottom: 1px solid #2a2e36; color: #9aa0a6; }
+  #messages { flex: 1; overflow-y: auto; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; }
+  .msg { line-height: 1.4; word-wrap: break-word; }
+  .msg .who { font-weight: 600; margin-right: 6px; }
+  .msg .who.me { color: #60a5fa; }
+  .msg .who.other { color: #fbbf24; }
+  .msg .time { font-size: 11px; color: #6b7280; margin-left: 6px; }
+  .msg.system { font-size: 12px; color: #6b7280; font-style: italic; }
+  .chat form { display: flex; gap: 8px; padding: 10px; border-top: 1px solid #2a2e36; }
+  .chat form input { flex: 1; }
+  .chat form button { margin: 0; }
   #log { white-space: pre-wrap; background: #0e1013; padding: 8px; border-radius: 6px; max-height: 240px; overflow: auto; margin: 0; }
 </style>
 </head>
@@ -45,20 +63,36 @@
   <section id="joinView">
     <label for="nameInput">Your name</label>
     <input id="nameInput" type="text" placeholder="Adir">
+    <label for="roomInput">Room</label>
+    <input id="roomInput" type="text" placeholder="friends">
+    <label for="passInput">Room password (everyone must use the same one)</label>
+    <input id="passInput" type="password">
     <button id="joinBtn">Join</button>
   </section>
 
-  <section id="callView" hidden>
-    <div class="row">
-      <button id="muteBtn" class="secondary">Mute</button>
-      <button id="leaveBtn" class="danger">Leave</button>
+  <section id="callView" class="call-grid" hidden>
+    <div>
+      <div class="row">
+        <button id="muteBtn" class="secondary">Mute</button>
+        <button id="leaveBtn" class="danger">Leave</button>
+      </div>
+      <div id="roomLabel" style="font-size:13px;color:#9aa0a6;margin-top:12px"></div>
+      <ul id="people"></ul>
     </div>
-    <ul id="people"></ul>
+
+    <div class="chat">
+      <h2>Chat</h2>
+      <div id="messages"></div>
+      <form id="chatForm" autocomplete="off">
+        <input id="chatInput" type="text" placeholder="Message" maxlength="2000">
+        <button type="submit">Send</button>
+      </form>
+    </div>
   </section>
 
   <div id="status"></div>
 
-  <details id="debug" open>
+  <details id="debug">
     <summary>Connection details</summary>
     <div id="relays">Signaling relays: not joined</div>
     <pre id="log"></pre>
@@ -69,7 +103,6 @@
 import { joinRoom, getRelaySockets } from 'https://esm.run/trystero@0.27.0'
 
 const APP_ID = 'adir-p2p-voice'   // change to anything unique to you
-const ROOM_ID = 'main'            // everyone joins this one call
 
 // TURN relay, used only when two devices can't connect directly (e.g. phone on mobile data).
 // Paste the ICE server list from your Metered "Open Relay" dashboard here.
@@ -82,14 +115,15 @@ const TURN_SERVERS = [
 const $ = id => document.getElementById(id)
 
 // Remember last-used values
-for (const k of ['name']) {
+for (const k of ['name', 'room']) {
   const v = localStorageGet(k)
   if (v) $(k + 'Input').value = v
 }
 function localStorageGet(k) { try { return localStorage.getItem('voice.' + k) } catch { return null } }
 function localStorageSet(k, v) { try { localStorage.setItem('voice.' + k, v) } catch {} }
 
-let room, mic, nameState, muteState
+let room, mic, nameState, muteState, chat
+const knownNames = new Set()   // users whose name we've already announced
 let audioCtx, noOneTimer
 const people = new Map()   // userId -> { li, audio, gain, analyser, raf }
 
@@ -100,6 +134,45 @@ function log(t) {
   $('log').scrollTop = $('log').scrollHeight
 }
 const short = id => (id || '').slice(0, 6)
+const nameOf = userId => nameState?.get(userId) || 'user ' + short(userId)
+
+window.addEventListener('error', e => log('Page error: ' + e.message))
+window.addEventListener('unhandledrejection', e => log('Page error: ' + (e.reason?.message || e.reason)))
+
+// ---------- Chat (in memory only: gone when you leave) ----------
+function addMessage(who, text, isMe) {
+  const box = $('messages')
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40
+  const div = document.createElement('div')
+  div.className = 'msg'
+  const w = document.createElement('span')
+  w.className = 'who ' + (isMe ? 'me' : 'other')
+  w.textContent = who
+  const t = document.createElement('span')
+  t.textContent = text
+  const time = document.createElement('span')
+  time.className = 'time'
+  time.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  div.append(w, t, time)
+  box.append(div)
+  if (atBottom || isMe) box.scrollTop = box.scrollHeight
+}
+function addSystem(text) {
+  const div = document.createElement('div')
+  div.className = 'msg system'
+  div.textContent = text
+  $('messages').append(div)
+  $('messages').scrollTop = $('messages').scrollHeight
+}
+
+$('chatForm').onsubmit = e => {
+  e.preventDefault()
+  const text = $('chatInput').value.trim()
+  if (!text || !chat) return
+  chat.send(text)
+  addMessage($('nameInput').value.trim() || 'Anon', text, true)
+  $('chatInput').value = ''
+}
 
 // Signaling relay health, every 2 seconds
 setInterval(() => {
@@ -113,9 +186,10 @@ $('joinBtn').onclick = async () => {
   if (room) return            // already joined / joining
   $('joinBtn').disabled = true
   const name = $('nameInput').value.trim() || 'Anon'
-  const roomId = ROOM_ID
-  const password = undefined
+  const roomId = $('roomInput').value.trim() || 'lobby'
+  const password = $('passInput').value || undefined
   localStorageSet('name', name)
+  localStorageSet('room', roomId)
 
   try {
     mic = await navigator.mediaDevices.getUserMedia({
@@ -149,8 +223,18 @@ $('joinBtn').onclick = async () => {
   })
   room.onPeerLeave(({ userId }) => log(`Peer disconnected: user ${short(userId)}`))
 
-  nameState = room.makeUserState('name', name)
-  muteState = room.makeUserState('muted', false)
+  // Start empty and then set(): the initial value is only a local default,
+  // so set() is what actually sends our name/mute state to everyone.
+  nameState = room.makeUserState('name', null)
+  muteState = room.makeUserState('muted', null)
+  nameState.set(name)
+  muteState.set(false)
+
+  chat = room.makeAction('chat')
+  chat.onMessage((text, { userId }) => {
+    if (typeof text !== 'string') return
+    addMessage(nameOf(userId), text.slice(0, 2000), false)
+  })
 
   // Me, at the top of the list
   addPerson('me', name + ' (you)', mic, true)
@@ -165,14 +249,23 @@ $('joinBtn').onclick = async () => {
   room.onPeerStream((stream, { userId }) => {
     log(`Receiving audio from ${short(userId)} (${stream.getAudioTracks().length} track)`)
     addPerson(userId, nameState.get(userId) || 'Connecting…', stream, false)
+    if (muteState.get(userId)) people.get(userId).li.querySelector('.muted-tag').hidden = false
   })
 
-  room.onUserLeave(({ userId }) => removePerson(userId))
+  room.onUserLeave(({ userId }) => {
+    if (knownNames.has(userId)) addSystem(`${nameOf(userId)} left`)
+    knownNames.delete(userId)
+    removePerson(userId)
+  })
 
   nameState.onChange((value, { userId, self }) => {
-    if (self) return
+    if (self || !value) return
+    if (!knownNames.has(userId)) {
+      knownNames.add(userId)
+      addSystem(`${value} joined`)
+    }
     const p = people.get(userId)
-    if (p) p.li.querySelector('.name').textContent = value || 'Anon'
+    if (p) p.li.querySelector('.name').textContent = value
   })
 
   muteState.onChange((value, { userId, self }) => {
@@ -181,12 +274,11 @@ $('joinBtn').onclick = async () => {
   })
 
   room.onError(err => log(`Error: ${err.code} – ${err.message}`))
-  window.addEventListener('error', e => log('Page error: ' + e.message))
-  window.addEventListener('unhandledrejection', e => log('Page error: ' + (e.reason?.message || e.reason)))
 
+  $('roomLabel').textContent = `Room: ${roomId}`
   $('joinView').hidden = true
   $('callView').hidden = false
-  status('In the call. Waiting for others…')
+  status('Waiting for others…')
 }
 
 $('muteBtn').onclick = () => {
@@ -203,6 +295,9 @@ $('leaveBtn').onclick = async () => {
   for (const id of [...people.keys()]) removePerson(id)
   audioCtx.close()
   room = null
+  chat = null
+  knownNames.clear()
+  $('messages').replaceChildren()
   $('joinBtn').disabled = false
   $('callView').hidden = true
   $('joinView').hidden = false
