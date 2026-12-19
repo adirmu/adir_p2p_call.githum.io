@@ -120,14 +120,31 @@ import { joinRoom, getRelaySockets } from 'https://esm.run/trystero@0.27.0'
 const APP_ID = 'adir-p2p-voice'   // change to anything unique to you
 
 // TURN relay, used only when two devices can't connect directly (e.g. phone on mobile data).
-// Paste the ICE server list from your Metered "Open Relay" dashboard here.
-// Leave it empty to stay direct-only.
+// EITHER paste your Metered credentials URL here (easiest):
+//   'https://YOURAPP.metered.live/api/v1/turn/credentials?apiKey=YOUR_API_KEY'
+const TURN_API_URL = ''
+// OR paste fixed TURN servers into this list. Leave both empty to stay direct-only.
 const TURN_SERVERS = [
   // { urls: 'turn:XXXX.relay.metered.ca:80',                username: 'YOUR_USERNAME', credential: 'YOUR_CREDENTIAL' },
   // { urls: 'turn:XXXX.relay.metered.ca:443',               username: 'YOUR_USERNAME', credential: 'YOUR_CREDENTIAL' },
   // { urls: 'turns:XXXX.relay.metered.ca:443?transport=tcp', username: 'YOUR_USERNAME', credential: 'YOUR_CREDENTIAL' },
 ]
 const $ = id => document.getElementById(id)
+
+async function getTurnServers() {
+  if (!TURN_API_URL) return TURN_SERVERS
+  try {
+    const res = await fetch(TURN_API_URL)
+    if (!res.ok) throw new Error('HTTP ' + res.status)
+    const list = await res.json()
+    const turnOnly = list.filter(s => [].concat(s.urls).some(u => /^turns?:/.test(u)))
+    log(`Got ${turnOnly.length} TURN servers from Metered`)
+    return turnOnly
+  } catch (e) {
+    log('Could not get TURN credentials: ' + e.message)
+    return TURN_SERVERS
+  }
+}
 
 // Remember last-used values
 for (const k of ['name', 'room']) {
@@ -138,6 +155,7 @@ function localStorageGet(k) { try { return localStorage.getItem('voice.' + k) } 
 function localStorageSet(k, v) { try { localStorage.setItem('voice.' + k, v) } catch {} }
 
 let room, mic, nameState, muteState, chat, images
+let turn = []   // TURN servers actually in use for this session
 const knownNames = new Set()   // users whose name we've already announced
 let audioCtx, noOneTimer
 const people = new Map()   // userId -> { li, audio, gain, analyser, raf }
@@ -311,12 +329,13 @@ $('joinBtn').onclick = async () => {
 
   audioCtx = new AudioContext()   // created on click so browsers allow audio
   await audioCtx.resume()
+  turn = await getTurnServers()
   room = joinRoom({
     appId: APP_ID,
     password,
-    ...(TURN_SERVERS.length ? { turnConfig: TURN_SERVERS } : {})
+    ...(turn.length ? { turnConfig: turn } : {})
   }, roomId)
-  log(`Joining room "${roomId}"${password ? ' (with password)' : ' (no password)'}, TURN ${TURN_SERVERS.length ? 'on' : 'off'}`)
+  log(`Joining room "${roomId}"${password ? ' (with password)' : ' (no password)'}, TURN ${turn.length ? 'on' : 'off'}`)
   let anyone = false
   clearTimeout(noOneTimer)
   noOneTimer = setTimeout(() => {
@@ -326,8 +345,8 @@ $('joinBtn').onclick = async () => {
 
   room.onPeerJoin(({ peerId, userId }) => {
     anyone = true
-    const conn = room.getPeers()[peerId]
-    log(`Peer connected: user ${short(userId)} (${conn?.direct === false ? 'relayed' : 'direct'})`)
+    log(`Peer connected: user ${short(userId)}`)
+    setTimeout(() => describeRoute(peerId, userId), 1500)
   })
   room.onPeerLeave(({ userId }) => log(`Peer disconnected: user ${short(userId)}`))
 
@@ -433,6 +452,25 @@ $('leaveBtn').onclick = async () => {
   status('Left the room.')
 }
 
+// Which path did a connection actually take? (direct/relayed, IPv4/IPv6)
+async function describeRoute(peerId, userId) {
+  const pc = room?.getPeers()[peerId]?.connection
+  if (!pc) return
+  const stats = await pc.getStats()
+  let pair
+  stats.forEach(r => {
+    if (r.type === 'transport' && r.selectedCandidatePairId) pair = stats.get(r.selectedCandidatePairId)
+  })
+  if (!pair) stats.forEach(r => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r })
+  if (!pair) return
+  const local = stats.get(pair.localCandidateId), remote = stats.get(pair.remoteCandidateId)
+  const relayed = local?.candidateType === 'relay' || remote?.candidateType === 'relay'
+  const addr = local?.address || local?.ip || ''
+  const ipv = addr.includes(':') ? 'IPv6' : addr ? 'IPv4' : '?'
+  const how = relayed ? 'RELAYED via TURN' : local?.candidateType === 'host' && remote?.candidateType === 'host' ? 'direct' : 'direct (through NAT)'
+  log(`  → route to ${short(userId)}: ${how}, ${ipv}`)
+}
+
 // What can this device reach? Gathers ICE candidates and reports their types.
 //   host  = local address (works between devices on the same network)
 //   srflx = public address found via STUN (needed for direct connections across the internet)
@@ -441,16 +479,19 @@ async function networkTest() {
   const pc = new RTCPeerConnection({
     iceServers: [
       { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
-      ...TURN_SERVERS
+      ...turn
     ]
   })
   const found = { host: 0, srflx: 0, relay: 0, prflx: 0 }
+  let globalV6 = false
   const publicIps = new Set()
   const mappedPorts = {}   // local port -> public ports seen from different STUN servers
   pc.onicecandidate = e => {
     if (!e.candidate) return
     const c = e.candidate
     found[c.type] = (found[c.type] || 0) + 1
+    // A global IPv6 address (2xxx:/3xxx:) is reachable from the internet with no NAT
+    if (c.type === 'host' && /^[23][0-9a-f]{3}:/i.test(c.address || '')) globalV6 = true
     if (c.type === 'srflx' && c.address) {
       publicIps.add(c.address)
       ;(mappedPorts[c.relatedPort] ??= new Set()).add(c.port)
@@ -467,6 +508,9 @@ async function networkTest() {
 
   const ipv = [...publicIps].map(ip => ip.includes(':') ? 'IPv6' : 'IPv4').join(', ') || 'none'
   log(`Network test: host ${found.host}, STUN/public ${found.srflx} (${ipv}), TURN ${found.relay}`)
+  log(globalV6
+    ? '  → IPv6: yes (public address). Direct connections to other IPv6 devices can skip NAT entirely.'
+    : '  → IPv6: no public IPv6 address seen.')
   const sets = Object.values(mappedPorts)
   if (sets.some(ports => ports.size > 1)) {
     log('  → NAT type: SYMMETRIC (strict). Direct connections to/from this device will mostly fail. Needs TURN.')
@@ -474,7 +518,7 @@ async function networkTest() {
     log('  → NAT type: friendly (cone). Direct connections should work from this side.')
   }
   if (!found.srflx) log('  → STUN got no answer: UDP is probably blocked on this network. Only TURN over TCP/443 will work here.')
-  if (TURN_SERVERS.length && !found.relay) log('  → TURN is set but gave no relay address: check the credentials.')
+  if (turn.length && !found.relay) log('  → TURN is set but gave no relay address: check the credentials.')
 }
 
 function addPerson(id, label, stream, isMe) {
