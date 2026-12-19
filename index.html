@@ -484,12 +484,16 @@ async function networkTest() {
   })
   const found = { host: 0, srflx: 0, relay: 0, prflx: 0 }
   let globalV6 = false
+  const seen = []
   const publicIps = new Set()
   const mappedPorts = {}   // local port -> public ports seen from different STUN servers
   pc.onicecandidate = e => {
     if (!e.candidate) return
     const c = e.candidate
     found[c.type] = (found[c.type] || 0) + 1
+    const a = c.address || '?'
+    const kind = a.endsWith('.local') ? 'hidden(mDNS)' : a.includes(':') ? 'IPv6 ' + a.split(':').slice(0, 2).join(':') + ':…' : 'IPv4'
+    seen.push(`${c.type}/${c.protocol}/${kind}`)
     // A global IPv6 address (2xxx:/3xxx:) is reachable from the internet with no NAT
     if (c.type === 'host' && /^[23][0-9a-f]{3}:/i.test(c.address || '')) globalV6 = true
     if (c.type === 'srflx' && c.address) {
@@ -508,6 +512,7 @@ async function networkTest() {
 
   const ipv = [...publicIps].map(ip => ip.includes(':') ? 'IPv6' : 'IPv4').join(', ') || 'none'
   log(`Network test: host ${found.host}, STUN/public ${found.srflx} (${ipv}), TURN ${found.relay}`)
+  log('  candidates: ' + [...new Set(seen)].join(', '))
   log(globalV6
     ? '  → IPv6: yes (public address). Direct connections to other IPv6 devices can skip NAT entirely.'
     : '  → IPv6: no public IPv6 address seen.')
